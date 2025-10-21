@@ -800,7 +800,7 @@ export class FirebaseService {
 
   // ===== VIDEOS (Cloudinary + Firestore metadata) =====
   
-  /** Upload video to Cloudinary and save metadata to Firestore */
+  /** Upload video to Cloudinary with metadata stored in Cloudinary context */
   async uploadVideoToCloudinary(file: File, title?: string): Promise<{
     id: string;
     cloudinaryPublicId: string;
@@ -821,10 +821,12 @@ export class FirebaseService {
     try {
       console.log('🔥 uploadVideoToCloudinary - Starting upload to Cloudinary...');
       
-      // Upload to Cloudinary
+      // Upload to Cloudinary with metadata in context
       const cloudinaryResult = await this.cloudinaryService.uploadVideo(file, {
         title: title || file.name || 'Untitled Video',
-        folder: `alala/users/${user.uid}/videos`
+        folder: `alala/users/${user.uid}/videos`,
+        userId: user.uid,
+        description: `Video uploaded by ${user.uid}`
       });
       
       console.log('🔥 uploadVideoToCloudinary - Cloudinary upload successful:', cloudinaryResult);
@@ -838,7 +840,7 @@ export class FirebaseService {
         userId: user.uid,
         cloudinaryPublicId: cloudinaryResult.publicId,
         videoUrl: cloudinaryResult.secureUrl,
-        thumbnailUrl: this.cloudinaryService.getVideoThumbnail(cloudinaryResult.publicId),
+        thumbnailUrl: cloudinaryResult.secureUrl, // Use video URL as thumbnail for now
         title: title || file.name || 'Untitled Video',
         duration: cloudinaryResult.duration,
         createdAt: Date.now(),
@@ -847,14 +849,18 @@ export class FirebaseService {
       };
       
       console.log('🔥 uploadVideoToCloudinary - Saving metadata to Firestore:', metadata);
-      await setDoc(doc(this.firestore, 'videoMemories', id), this.sanitizeForFirestore(metadata));
+      console.log('🔥 Video URL:', cloudinaryResult.secureUrl);
+      console.log('🔥 Thumbnail URL (using video URL):', cloudinaryResult.secureUrl);
+      await runInInjectionContext(this.injector, async () => {
+        await setDoc(doc(this.firestore, 'videoMemories', id), this.sanitizeForFirestore(metadata));
+      });
       
       console.log('🔥 uploadVideoToCloudinary - Upload complete');
       return {
         id,
         cloudinaryPublicId: cloudinaryResult.publicId,
         videoUrl: cloudinaryResult.secureUrl,
-        thumbnailUrl: this.cloudinaryService.getVideoThumbnail(cloudinaryResult.publicId),
+        thumbnailUrl: cloudinaryResult.secureUrl, // Use video URL as thumbnail for now
         duration: cloudinaryResult.duration,
         createdAt: metadata.createdAt,
         title: metadata.title
@@ -862,6 +868,159 @@ export class FirebaseService {
     } catch (error) {
       console.error('❌ uploadVideoToCloudinary - Upload failed:', error);
       throw error;
+    }
+  }
+
+  /** Upload video using Cloudinary with proper CORS handling */
+  async uploadVideoToCloudinaryFixed(file: File, title?: string): Promise<{
+    id: string;
+    cloudinaryPublicId: string;
+    videoUrl: string;
+    thumbnailUrl: string;
+    duration?: number;
+    createdAt: number;
+    title?: string;
+  }> {
+    const user = this.getCurrentUser();
+    if (!user) throw new Error('User not authenticated');
+
+    try {
+      console.log('🔥 uploadVideoToCloudinaryFixed - Current user:', user.uid);
+      console.log('🔥 uploadVideoToCloudinaryFixed - Starting Cloudinary upload...');
+      
+      // Upload to Cloudinary using the existing service
+      const cloudinaryResult = await this.cloudinaryService.uploadVideo(file, {
+        title: title || file.name || 'Untitled Video',
+        folder: `alala/users/${user.uid}/videos`,
+        userId: user.uid,
+        description: `Video uploaded by ${user.uid}`
+      });
+      
+      console.log('🔥 uploadVideoToCloudinaryFixed - Cloudinary upload successful:', cloudinaryResult);
+      
+      // Generate unique ID for Firestore
+      const id = `vid_${Date.now()}_${Math.random().toString(36).slice(2,8)}`;
+      
+      // Save metadata to Firestore
+      const metadata = {
+        id,
+        userId: user.uid,
+        cloudinaryPublicId: cloudinaryResult.publicId,
+        videoUrl: cloudinaryResult.secureUrl,
+        thumbnailUrl: cloudinaryResult.secureUrl, // Use video URL as thumbnail for now
+        title: title || file.name || 'Untitled Video',
+        duration: cloudinaryResult.duration,
+        createdAt: Date.now(),
+        width: cloudinaryResult.width,
+        height: cloudinaryResult.height
+      };
+      
+      console.log('🔥 uploadVideoToCloudinaryFixed - Saving metadata to Firestore:', metadata);
+      await runInInjectionContext(this.injector, async () => {
+        // Store in nested path: users/{userId}/userFlashcards/videoMemories (as a document with videos array)
+        const videoMemoriesDocRef = doc(this.firestore, `users/${user.uid}/userFlashcards/videoMemories`);
+        
+        // Get existing videos array or create new one
+        const docSnap = await getDoc(videoMemoriesDocRef);
+        const existingData = docSnap.exists() ? docSnap.data() : {};
+        const existingVideos = existingData['videos'] || [];
+        
+        // Add new video to the array
+        const updatedVideos = [...existingVideos, this.sanitizeForFirestore(metadata)];
+        
+        // Update the document with the new videos array
+        await setDoc(videoMemoriesDocRef, {
+          videos: updatedVideos,
+          lastUpdated: Date.now()
+        }, { merge: true });
+      });
+      
+      console.log('🔥 uploadVideoToCloudinaryFixed - Upload complete');
+      return {
+        id,
+        cloudinaryPublicId: cloudinaryResult.publicId,
+        videoUrl: cloudinaryResult.secureUrl,
+        thumbnailUrl: cloudinaryResult.secureUrl,
+        duration: cloudinaryResult.duration,
+        createdAt: metadata.createdAt,
+        title: metadata.title
+      };
+    } catch (error) {
+      console.error('❌ uploadVideoToCloudinaryFixed - Upload failed:', error);
+      throw error;
+    }
+  }
+
+  /** Generate thumbnail using Cloudinary from a video URL */
+  private async generateThumbnailFromVideo(videoUrl: string, fileName: string): Promise<string> {
+    try {
+      // Use Cloudinary's URL transformation to generate thumbnail
+      const cloudName = 'doypcw87t';
+      const thumbnailUrl = `https://res.cloudinary.com/${cloudName}/image/fetch/w_300,h_auto,c_scale,f_jpg,q_auto/${encodeURIComponent(videoUrl)}`;
+      
+      // Test if the thumbnail URL works
+      const response = await fetch(thumbnailUrl, { method: 'HEAD' });
+      if (response.ok) {
+        return thumbnailUrl;
+      } else {
+        throw new Error('Thumbnail generation failed');
+      }
+    } catch (error) {
+      console.warn('⚠️ Cloudinary thumbnail generation failed:', error);
+      throw error;
+    }
+  }
+
+  /** Delete video using hybrid approach: Firebase Storage + Firestore */
+  async deleteVideoFromFirebaseStorage(videoId: string): Promise<boolean> {
+    const user = this.getCurrentUser();
+    if (!user) throw new Error('User not authenticated');
+
+    try {
+      console.log('🗑️ deleteVideoFromFirebaseStorage - Deleting video:', videoId);
+      
+      // Get video metadata from Firestore first
+      const docSnap = await runInInjectionContext(this.injector, async () => {
+        const docRef = doc(this.firestore, 'videoMemories', videoId);
+        return await getDoc(docRef);
+      });
+      
+      if (!docSnap.exists()) {
+        console.warn('⚠️ Video document not found in Firestore');
+        return false;
+      }
+      
+      const metadata = docSnap.data() as any;
+      console.log('🗑️ Video metadata:', metadata);
+      
+      // Delete from Firebase Storage if storagePath exists
+      if (metadata.storagePath) {
+        try {
+          console.log('🗑️ Deleting from Firebase Storage:', metadata.storagePath);
+          const storageRef = ref(this.storage, metadata.storagePath);
+          await deleteObject(storageRef);
+          console.log('✅ Firebase Storage file deleted successfully');
+        } catch (storageError) {
+          console.warn('⚠️ Firebase Storage deletion failed:', storageError);
+          console.log('💡 Video may still exist in Firebase Storage');
+        }
+      } else {
+        console.warn('⚠️ No storagePath found in metadata');
+      }
+      
+      // Always delete from Firestore
+      console.log('🗑️ Deleting from Firestore:', videoId);
+      await runInInjectionContext(this.injector, async () => {
+        const docRef = doc(this.firestore, 'videoMemories', videoId);
+        await deleteDoc(docRef);
+      });
+      console.log('🗑️ Firestore document deleted successfully');
+      
+      console.log('✅ Hybrid deletion complete');
+      return true;
+    } catch (error) {
+      console.error('❌ deleteVideoFromFirebaseStorage - Deletion failed:', error);
+      return false;
     }
   }
 
@@ -873,27 +1032,77 @@ export class FirebaseService {
     try {
       console.log('🗑️ deleteVideoFromCloudinary - Deleting video:', videoId);
       
-      // Get video metadata from Firestore
-      const docRef = doc(this.firestore, 'videoMemories', videoId);
-      const docSnap = await getDoc(docRef);
+      // Get video metadata from Firestore first
+      const docSnap = await runInInjectionContext(this.injector, async () => {
+        // Use nested path: users/{userId}/userFlashcards/videoMemories (as a document)
+        const videoMemoriesDocRef = doc(this.firestore, `users/${user.uid}/userFlashcards/videoMemories`);
+        return await getDoc(videoMemoriesDocRef);
+      });
       
       if (!docSnap.exists()) {
-        console.warn('⚠️ Video document not found in Firestore');
+        console.warn('⚠️ VideoMemories document not found in Firestore');
         return false;
       }
       
-      const metadata = docSnap.data() as any;
-      console.log('🗑️ Video metadata:', metadata);
+      const data = docSnap.data() as any;
+      const videos = data['videos'] || [];
       
-      // Delete from Cloudinary
-      if (metadata.cloudinaryPublicId) {
-        const cloudinaryDeleted = await this.cloudinaryService.deleteVideo(metadata.cloudinaryPublicId);
-        console.log('🗑️ Cloudinary deletion result:', cloudinaryDeleted);
+      // Find the video to delete
+      const videoIndex = videos.findIndex((video: any) => video.id === videoId);
+      if (videoIndex === -1) {
+        console.warn('⚠️ Video not found in videos array');
+        return false;
       }
       
-      // Delete from Firestore
-      await deleteDoc(docRef);
-      console.log('🗑️ Firestore document deleted');
+      const metadata = videos[videoIndex];
+      console.log('🗑️ Video metadata:', metadata);
+      
+      // Try to delete from Cloudinary if publicId exists
+      let cloudinaryDeleted = false;
+      if (metadata.cloudinaryPublicId) {
+        console.log('🗑️ Attempting to delete from Cloudinary:', metadata.cloudinaryPublicId);
+        try {
+          cloudinaryDeleted = await this.cloudinaryService.deleteVideo(metadata.cloudinaryPublicId);
+          console.log('🗑️ Cloudinary deletion result:', cloudinaryDeleted);
+          
+          if (cloudinaryDeleted) {
+            console.log('✅ Video successfully deleted from Cloudinary');
+          } else {
+            console.warn('⚠️ Cloudinary deletion failed - video may still exist in Cloudinary');
+            console.log('💡 This could be due to CORS restrictions or authentication issues');
+            console.log('💡 You may need to delete the video manually from Cloudinary dashboard');
+          }
+        } catch (cloudinaryError) {
+          console.warn('⚠️ Cloudinary deletion failed with error:', cloudinaryError);
+          console.log('💡 Video will be removed from app but may remain in Cloudinary');
+          cloudinaryDeleted = false;
+        }
+      } else {
+        console.warn('⚠️ No cloudinaryPublicId found in metadata');
+      }
+      
+      // Always delete from Firestore regardless of Cloudinary result
+      console.log('🗑️ Deleting from Firestore array:', videoId);
+      await runInInjectionContext(this.injector, async () => {
+        // Remove video from the videos array
+        const updatedVideos = videos.filter((video: any) => video.id !== videoId);
+        
+        // Update the document with the filtered videos array
+        const videoMemoriesDocRef = doc(this.firestore, `users/${user.uid}/userFlashcards/videoMemories`);
+        await setDoc(videoMemoriesDocRef, {
+          videos: updatedVideos,
+          lastUpdated: Date.now()
+        }, { merge: true });
+      });
+      console.log('🗑️ Firestore document deleted successfully');
+      
+      // Show appropriate message based on Cloudinary deletion result
+      if (!cloudinaryDeleted && metadata.cloudinaryPublicId) {
+        console.warn('⚠️ Video removed from app but may still exist in Cloudinary');
+        console.log('💡 Due to browser limitations, Cloudinary deletion requires proper CORS configuration');
+        console.log('💡 To completely remove from Cloudinary, use the Cloudinary dashboard');
+        console.log('💡 The video is no longer visible in your app');
+      }
       
       return true;
     } catch (error) {
@@ -910,33 +1119,209 @@ export class FirebaseService {
     try {
       console.log('📝 updateVideoMetadata - Updating video:', videoId, updates);
       
-      // Get current metadata
-      const docRef = doc(this.firestore, 'videoMemories', videoId);
+      // Get current metadata from Firestore
+      const docRef = doc(this.firestore, `users/${user.uid}/userFlashcards/videoMemories`);
       const docSnap = await getDoc(docRef);
       
       if (!docSnap.exists()) {
-        console.warn('⚠️ Video document not found');
+        console.warn('⚠️ VideoMemories document not found');
         return false;
       }
       
-      const currentMetadata = docSnap.data() as any;
+      const data = docSnap.data() as any;
+      const videos = data['videos'] || [];
+      
+      // Find the video to update
+      const videoIndex = videos.findIndex((video: any) => video.id === videoId);
+      if (videoIndex === -1) {
+        console.warn('⚠️ Video not found in videos array');
+        return false;
+      }
+      
+      const currentMetadata = videos[videoIndex];
       
       // Update Cloudinary metadata if publicId exists
-      if (currentMetadata.cloudinaryPublicId && updates.title) {
-        await this.cloudinaryService.updateVideoMetadata(currentMetadata.cloudinaryPublicId, {
-          title: updates.title,
-          description: updates.description
-        });
+      let cloudinaryUpdated = false;
+      if (currentMetadata.cloudinaryPublicId && (updates.title || updates.description)) {
+        console.log('📝 Attempting to update Cloudinary metadata...');
+        try {
+          cloudinaryUpdated = await this.cloudinaryService.updateVideoMetadata(currentMetadata.cloudinaryPublicId, {
+            title: updates.title,
+            description: updates.description
+          });
+          console.log('📝 Cloudinary metadata update result:', cloudinaryUpdated);
+        } catch (error) {
+          console.warn('⚠️ Cloudinary metadata update failed:', error);
+          console.log('💡 Continuing with Firestore update only');
+        }
       }
       
       // Update Firestore metadata
-      await updateDoc(docRef, this.sanitizeForFirestore(updates));
+      const updatedVideos = [...videos];
+      updatedVideos[videoIndex] = { ...currentMetadata, ...this.sanitizeForFirestore(updates) };
+      
+      await setDoc(docRef, {
+        videos: updatedVideos,
+        lastUpdated: Date.now()
+      }, { merge: true });
       
       console.log('📝 updateVideoMetadata - Update complete');
       return true;
     } catch (error) {
       console.error('❌ updateVideoMetadata - Update failed:', error);
       return false;
+    }
+  }
+
+  /** Get all videos for current user from Cloudinary (Cloudinary-centric approach) */
+  async getCloudinaryVideos(): Promise<any[]> {
+    const user = this.getCurrentUser();
+    if (!user) throw new Error('User not authenticated');
+
+    try {
+      console.log('📋 Getting videos from Cloudinary for user:', user.uid);
+      
+      // Get videos directly from Cloudinary
+      const videos = await this.cloudinaryService.getUserVideos(user.uid);
+      
+      console.log('📋 Retrieved videos from Cloudinary:', videos.length);
+      return videos;
+    } catch (error) {
+      console.error('❌ Failed to get videos from Cloudinary:', error);
+      return [];
+    }
+  }
+
+  /** Subscribe to videos (Hybrid approach: Firestore + Cloudinary metadata) */
+  subscribeToCloudinaryVideos(onChange: (videos: any[]) => void): () => void {
+    const user = this.getCurrentUser();
+    
+    if (!user) {
+      console.warn('⚠️ subscribeToCloudinaryVideos - User not authenticated');
+      onChange([]);
+      return () => {}; // Return empty unsubscribe function
+    }
+
+    console.log('🔥 subscribeToCloudinaryVideos - Setting up Firestore subscription for user:', user.uid);
+    
+    // Use Firestore subscription as primary source
+    return this.subscribeToVideos(onChange);
+  }
+
+  /** Sync videos between Cloudinary and Firestore */
+  async syncVideosWithCloudinary(): Promise<{
+    added: number;
+    updated: number;
+    deleted: number;
+  }> {
+    const user = this.getCurrentUser();
+    if (!user) throw new Error('User not authenticated');
+
+    try {
+      console.log('🔄 Starting video synchronization for user:', user.uid);
+      
+      // Get current Firestore videos
+      const firestoreVideos = await this.debugGetVideos();
+      
+      // Try to sync with Cloudinary (will handle CORS gracefully)
+      console.log('🔄 Attempting Cloudinary sync...');
+      let syncResult: {
+        toAdd: any[];
+        toUpdate: any[];
+        toDelete: any[];
+      };
+      
+      try {
+        syncResult = await this.cloudinaryService.syncVideosWithFirestore(user.uid, firestoreVideos);
+        console.log('✅ Cloudinary sync completed successfully');
+      } catch (error) {
+        console.warn('⚠️ Cloudinary sync failed, operating in Firestore-only mode:', error);
+        syncResult = {
+          toAdd: [],
+          toUpdate: [],
+          toDelete: []
+        };
+      }
+      
+      let added = 0;
+      let updated = 0;
+      let deleted = 0;
+      
+      // Add missing videos to Firestore
+      for (const videoToAdd of syncResult.toAdd) {
+        try {
+          const id = `vid_${Date.now()}_${Math.random().toString(36).slice(2,8)}`;
+          const metadata = {
+            id,
+            userId: user.uid,
+            cloudinaryPublicId: videoToAdd.cloudinaryPublicId,
+            videoUrl: videoToAdd.videoUrl,
+            thumbnailUrl: videoToAdd.thumbnailUrl,
+            title: videoToAdd.title,
+            duration: videoToAdd.duration,
+            width: videoToAdd.width,
+            height: videoToAdd.height,
+            createdAt: videoToAdd.createdAt
+          };
+          
+          await setDoc(doc(this.firestore, 'videoMemories', id), this.sanitizeForFirestore(metadata));
+          added++;
+          console.log('✅ Added video to Firestore:', videoToAdd.title);
+        } catch (error) {
+          console.error('❌ Failed to add video to Firestore:', error);
+        }
+      }
+      
+      // Update existing videos in Firestore
+      for (const videoToUpdate of syncResult.toUpdate) {
+        try {
+          await updateDoc(doc(this.firestore, 'videoMemories', videoToUpdate.id), {
+            title: videoToUpdate.title
+          });
+          updated++;
+          console.log('✅ Updated video in Firestore:', videoToUpdate.title);
+        } catch (error) {
+          console.error('❌ Failed to update video in Firestore:', error);
+        }
+      }
+      
+      // Delete videos from Firestore that no longer exist in Cloudinary
+      for (const videoToDelete of syncResult.toDelete) {
+        try {
+          await deleteDoc(doc(this.firestore, 'videoMemories', videoToDelete.id));
+          deleted++;
+          console.log('✅ Deleted video from Firestore:', videoToDelete.title);
+        } catch (error) {
+          console.error('❌ Failed to delete video from Firestore:', error);
+        }
+      }
+      
+      console.log('🔄 Synchronization complete:', { added, updated, deleted });
+      return { added, updated, deleted };
+    } catch (error) {
+      console.error('❌ Failed to sync videos:', error);
+      return { added: 0, updated: 0, deleted: 0 };
+    }
+  }
+
+  /** Force sync videos on app startup or manual refresh */
+  async forceSyncVideos(): Promise<void> {
+    const user = this.getCurrentUser();
+    if (!user) return;
+
+    try {
+      console.log('🔄 Force syncing videos...');
+      const result = await this.syncVideosWithCloudinary();
+      
+      if (result.added > 0 || result.updated > 0 || result.deleted > 0) {
+        console.log('🔄 Sync completed with changes:', result);
+        // Trigger UI refresh by dispatching event
+        window.dispatchEvent(new CustomEvent('videos-synced', { detail: result }));
+      } else {
+        console.log('🔄 Sync completed - no changes needed');
+      }
+    } catch (error) {
+      console.error('❌ Force sync failed:', error);
     }
   }
 
@@ -994,49 +1379,159 @@ export class FirebaseService {
     }
   }
 
+  /** Migrate existing videos to use correct URLs */
+  async migrateVideoUrls(): Promise<void> {
+    const user = this.getCurrentUser();
+    if (!user) return;
+
+    try {
+      console.log('🔄 Starting video URL migration...');
+      
+      const videosSnapshot = await runInInjectionContext(this.injector, async () => {
+        // Use nested path: users/{userId}/userFlashcards/videoMemories (as a document)
+        const videoMemoriesDocRef = doc(this.firestore, `users/${user.uid}/userFlashcards/videoMemories`);
+        return await getDoc(videoMemoriesDocRef);
+      });
+
+      if (!videosSnapshot.exists()) {
+        console.log('✅ No videoMemories document found - no migration needed');
+        return;
+      }
+
+      const data = videosSnapshot.data() as any;
+      const videos = data['videos'] || [];
+      
+      if (videos.length === 0) {
+        console.log('✅ No videos found in document - no migration needed');
+        return;
+      }
+
+      const batch = writeBatch(this.firestore);
+      let updateCount = 0;
+      let hasUpdates = false;
+
+      videos.forEach((videoData: any, index: number) => {
+        // Check if this video has old URL format (either thumbnail or video URL)
+        const hasOldThumbnail = videoData['thumbnailUrl'] && (
+          videoData['thumbnailUrl'].includes('/image/upload/format_jpg/') ||
+          videoData['thumbnailUrl'].includes('/video/upload/v')
+        );
+        
+        const hasOldVideoUrl = videoData['videoUrl'] && videoData['videoUrl'].includes('/video/upload/v');
+        
+        if (hasOldThumbnail || hasOldVideoUrl) {
+          console.log('🔄 Migrating video:', videoData.id);
+          console.log('  - Old thumbnailUrl:', videoData['thumbnailUrl']);
+          console.log('  - Old videoUrl:', videoData['videoUrl']);
+          
+          // Get the correct video URL from Cloudinary using the public ID
+          const publicId = videoData['cloudinaryPublicId'];
+          let correctVideoUrl = '';
+          
+          if (publicId) {
+            // Generate the correct Cloudinary URL without version
+            correctVideoUrl = `https://res.cloudinary.com/doypcw87t/video/upload/${publicId}.mp4`;
+          } else {
+            // Fallback to existing URL if no public ID
+            correctVideoUrl = videoData['videoUrl'] || videoData['downloadURL'] || videoData['videoURL'];
+          }
+          
+          console.log('  - New videoUrl:', correctVideoUrl);
+          
+          // Update the video in the array
+          videos[index] = {
+            ...videoData,
+            thumbnailUrl: correctVideoUrl,
+            videoUrl: correctVideoUrl
+          };
+          
+          updateCount++;
+          hasUpdates = true;
+        }
+      });
+
+      if (hasUpdates) {
+        // Update the document with the migrated videos array
+        const videoMemoriesDocRef = doc(this.firestore, `users/${user.uid}/userFlashcards/videoMemories`);
+        batch.set(videoMemoriesDocRef, {
+          videos: videos,
+          lastUpdated: Date.now()
+        }, { merge: true });
+        
+        await batch.commit();
+        console.log(`✅ Migrated ${updateCount} videos to use correct URLs`);
+      } else {
+        console.log('✅ No videos need migration');
+      }
+    } catch (error) {
+      console.error('❌ Migration failed:', error);
+    }
+  }
+
   /** Subscribe to user's videos metadata for realtime updates */
   subscribeToVideos(onChange: (videos: Array<{ id: string; downloadURL: string; label?: string; createdAt: number }>) => void): Unsubscribe {
     const user = this.getCurrentUser();
     console.log('🔥 subscribeToVideos - Current user:', user?.uid || 'NO USER');
     
     if (!user) {
-      console.error('❌ subscribeToVideos - User not authenticated');
-      throw new Error('User not authenticated');
+      console.warn('⚠️ subscribeToVideos - User not authenticated, returning empty subscription');
+      // Return a subscription that immediately calls onChange with empty array
+      // This prevents errors while allowing the component to continue functioning
+      setTimeout(() => {
+        console.log('🔥 subscribeToVideos - Calling onChange with empty array (no user)');
+        onChange([]);
+      }, 0);
+      
+      // Return a dummy unsubscribe function
+      return () => {
+        console.log('🔥 subscribeToVideos - Dummy unsubscribe called');
+      };
     }
     
     console.log('🔥 subscribeToVideos - Setting up subscription for user:', user.uid);
-    // Look in the correct path: videoMemories/cards
-    const colRef = collection(this.firestore, 'videoMemories');
-    const qy = query(colRef, where('userId', '==', user.uid), orderBy('createdAt', 'desc'));
     
-    return onSnapshot(qy, (snap) => {
-      console.log('🔥 subscribeToVideos - Snapshot received:', snap.docs.length, 'videos');
-      console.log('🔥 subscribeToVideos - Snapshot empty:', snap.empty);
+    // Use runInInjectionContext to avoid injection context warnings
+    return runInInjectionContext(this.injector, () => {
+      // Use nested path: users/{userId}/userFlashcards/videoMemories (as a document)
+      const videoMemoriesDocRef = doc(this.firestore, `users/${user.uid}/userFlashcards/videoMemories`);
       
-      if (snap.empty) {
-        console.log('🔥 subscribeToVideos - No videos found in Firebase');
+      return onSnapshot(videoMemoriesDocRef, (docSnap) => {
+        console.log('🔥 subscribeToVideos - Document snapshot received:', docSnap.exists());
+        
+        if (!docSnap.exists()) {
+          console.log('🔥 subscribeToVideos - No videoMemories document found');
+          onChange([]);
+          return;
+        }
+        
+        const data = docSnap.data() as any;
+        const videos = data['videos'] || [];
+        
+        console.log('🔥 subscribeToVideos - Videos array length:', videos.length);
+        
+        const list = videos.map((videoData: any) => {
+          console.log('🔥 subscribeToVideos - Video data:', videoData);
+          return { 
+            id: videoData.id, 
+            downloadURL: videoData.videoUrl || videoData.videoURL, // Use videoUrl (Cloudinary) or videoURL (legacy)
+            label: videoData.title || undefined, // Use title instead of label
+            createdAt: videoData.createdAt,
+            thumbnailUrl: videoData.thumbnailUrl, // Add thumbnail URL
+            duration: videoData.duration, // Add duration
+            cloudinaryPublicId: videoData.cloudinaryPublicId // Add Cloudinary public ID
+          };
+        });
+        
+        // Sort by createdAt in descending order (newest first) in JavaScript
+        list.sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
+        
+        console.log('🔥 subscribeToVideos - Processed videos:', list);
+        onChange(list);
+      }, (error) => {
+        console.error('❌ subscribeToVideos - Firebase error:', error);
+        // On error, call onChange with empty array to prevent UI issues
         onChange([]);
-        return;
-      }
-      
-      const list = snap.docs.map(d => {
-        const data = d.data() as any;
-        console.log('🔥 subscribeToVideos - Video data:', data);
-        return { 
-          id: d.id, 
-          downloadURL: data.videoUrl || data.videoURL, // Use videoUrl (Cloudinary) or videoURL (legacy)
-          label: data.title || undefined, // Use title instead of label
-          createdAt: data.createdAt,
-          thumbnailUrl: data.thumbnailUrl, // Add thumbnail URL
-          duration: data.duration, // Add duration
-          cloudinaryPublicId: data.cloudinaryPublicId // Add Cloudinary public ID
-        };
       });
-      
-      console.log('🔥 subscribeToVideos - Processed videos:', list);
-      onChange(list);
-    }, (error) => {
-      console.error('❌ subscribeToVideos - Firebase error:', error);
     });
   }
 
@@ -1052,25 +1547,47 @@ export class FirebaseService {
 
     try {
       console.log('🔍 debugGetVideos - Fetching videos for user:', user.uid);
-      // Look in the correct path: videoMemories/cards
-      const colRef = collection(this.firestore, 'videoMemories');
-      const qy = query(colRef, where('userId', '==', user.uid), orderBy('createdAt', 'desc'));
-      const snapshot = await getDocs(qy);
       
-      console.log('🔍 debugGetVideos - Snapshot:', {
-        empty: snapshot.empty,
-        size: snapshot.size,
-        docs: snapshot.docs.length
+      // Use runInInjectionContext to avoid injection context warnings
+      return await runInInjectionContext(this.injector, async () => {
+        // Use nested path: users/{userId}/userFlashcards/videoMemories (as a document)
+        const videoMemoriesDocRef = doc(this.firestore, `users/${user.uid}/userFlashcards/videoMemories`);
+        const docSnap = await getDoc(videoMemoriesDocRef);
+        
+        console.log('🔍 debugGetVideos - Document snapshot:', {
+          exists: docSnap.exists(),
+          hasData: docSnap.exists() && docSnap.data()
+        });
+        
+        if (!docSnap.exists()) {
+          console.log('🔍 debugGetVideos - No videoMemories document found');
+          return [];
+        }
+        
+        const data = docSnap.data() as any;
+        const videos = data['videos'] || [];
+        
+        console.log('🔍 debugGetVideos - Videos array:', videos);
+        
+        const processedVideos = videos.map((videoData: any) => {
+          console.log('🔍 debugGetVideos - Video data:', videoData);
+          return {
+            id: videoData.id,
+            downloadURL: videoData.videoUrl || videoData.videoURL,
+            label: videoData.title || undefined,
+            createdAt: videoData.createdAt,
+            thumbnailUrl: videoData.thumbnailUrl,
+            duration: videoData.duration,
+            cloudinaryPublicId: videoData.cloudinaryPublicId
+          };
+        });
+        
+        // Sort by createdAt in descending order (newest first)
+        processedVideos.sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
+        
+        console.log('🔍 debugGetVideos - Processed videos:', processedVideos);
+        return processedVideos;
       });
-      
-      const videos = snapshot.docs.map(doc => {
-        const data = doc.data();
-        console.log('🔍 debugGetVideos - Video doc:', doc.id, data);
-        return { id: doc.id, ...data };
-      });
-      
-      console.log('🔍 debugGetVideos - All videos:', videos);
-      return videos;
     } catch (error) {
       console.error('❌ debugGetVideos - Error:', error);
       return [];

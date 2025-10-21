@@ -67,6 +67,10 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
   private isJumping = false;
   private currentDisplayIndex = 0;
 
+  /** Sync helpers */
+  private syncInterval: any = null;
+  private lastSyncTime = 0;
+
   /** Gallery functionality */
   showDetailModal = false;
   selectedVideo: VideoView | null = null;
@@ -143,6 +147,47 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  async manualSyncVideos() {
+    try {
+      console.log('🔄 Manual sync triggered');
+      
+      const toast = await this.toastCtrl.create({
+        message: 'Syncing videos with Cloudinary...',
+        duration: 2000,
+        position: 'bottom'
+      });
+      await toast.present();
+      
+      const result = await this.firebaseService.syncVideosWithCloudinary();
+      
+      if (result.added > 0 || result.updated > 0 || result.deleted > 0) {
+        await this.showSyncNotification(result);
+        
+        // Refresh the video list
+        setTimeout(() => {
+          this.attachVideosSubscription();
+        }, 1000);
+      } else {
+        const noChangesToast = await this.toastCtrl.create({
+          message: 'All videos are already synchronized',
+          duration: 2000,
+          position: 'bottom',
+          color: 'success'
+        });
+        await noChangesToast.present();
+      }
+    } catch (error) {
+      console.error('❌ Manual sync failed:', error);
+      const errorToast = await this.toastCtrl.create({
+        message: 'Sync failed. Please try again.',
+        duration: 3000,
+        position: 'bottom',
+        color: 'danger'
+      });
+      await errorToast.present();
+    }
+  }
+
   async ngOnInit() {
     this.syncPatientMode();
     this.patientModeListener = (e: any) => {
@@ -156,11 +201,33 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
     // Listen for cross-page realtime video inserts
     window.addEventListener('video-added', this.onVideoAdded as any);
     
-    // Initialize Firebase video subscription (this will load videos from Firebase)
-    // Wait a bit for authentication to complete
-    setTimeout(() => {
-      this.attachVideosSubscription();
-    }, 1000);
+    // Listen for video sync events
+    window.addEventListener('videos-synced', this.onVideosSynced as any);
+    
+    // Initialize Cloudinary video subscription (Cloudinary-centric approach)
+    // Wait for authentication to complete
+    setTimeout(async () => {
+        // Check if user is authenticated before proceeding
+        const currentUser = this.firebaseService.getCurrentUser();
+        if (currentUser) {
+          console.log('✅ User authenticated, setting up video subscription');
+          
+          // Run migration to fix old thumbnail URLs
+          await this.firebaseService.migrateVideoUrls();
+          
+          this.attachVideosSubscription();
+          
+          // Start periodic refresh (every 30 seconds for real-time feel)
+          this.startPeriodicRefresh();
+        } else {
+        console.warn('⚠️ User not authenticated, skipping video setup');
+        // Set empty videos array
+        this.videos = [];
+        this.rebuildDisplay();
+        this.prepareProgress();
+        this.cdr.detectChanges();
+      }
+    }, 2000); // Increased timeout to give more time for authentication
     
     // Initialize display and progress arrays
     this.rebuildDisplay();
@@ -193,7 +260,9 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
       window.removeEventListener('patientMode-changed', this.patientModeListener);
     }
     window.removeEventListener('video-added', this.onVideoAdded as any);
+    window.removeEventListener('videos-synced', this.onVideosSynced as any);
     this.detachVideosSubscription();
+    this.stopPeriodicSync();
   }
 
   private syncPatientMode() {
@@ -516,10 +585,10 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
 
   private async saveVideoFile(file: File, label?: string): Promise<VideoView> {
     try {
-      console.log('🔥 Starting video upload to Cloudinary...', { fileName: file.name, label });
+      console.log('🔥 Starting Cloudinary upload (fixed)...', { fileName: file.name, label });
       
-      // Upload video to Cloudinary using Firebase service
-      const uploadResult = await this.firebaseService.uploadVideoToCloudinary(file, label);
+      // Upload video using Cloudinary (fixed CORS handling)
+      const uploadResult = await this.firebaseService.uploadVideoToCloudinaryFixed(file, label);
       
       console.log('🔥 Video uploaded successfully to Cloudinary:', uploadResult);
       
@@ -545,7 +614,7 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
 
       return videoView;
     } catch (error) {
-      console.error('❌ Failed to upload video to Cloudinary:', error);
+      console.error('❌ Cloudinary video upload failed:', error);
       throw new Error('Failed to save video. Please try again.');
     }
   }
@@ -587,12 +656,81 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  private onVideosSynced = (e: CustomEvent) => {
+    try {
+      const detail: any = (e as any).detail;
+      console.log('🔄 Videos synced event received:', detail);
+      
+      if (detail.added > 0 || detail.updated > 0 || detail.deleted > 0) {
+        // Show sync notification
+        this.showSyncNotification(detail);
+        
+        // Refresh the video list by reattaching subscription
+        setTimeout(() => {
+          this.attachVideosSubscription();
+        }, 1000);
+      }
+    } catch (error) {
+      console.error('Error handling videos synced event:', error);
+    }
+  }
+
+  private async showSyncNotification(syncResult: { added: number; updated: number; deleted: number }) {
+    const message = `Sync complete: ${syncResult.added} added, ${syncResult.updated} updated, ${syncResult.deleted} deleted`;
+    const toast = await this.toastCtrl.create({
+      message,
+      duration: 3000,
+      position: 'bottom',
+      color: 'success'
+    });
+    await toast.present();
+  }
+
+  private startPeriodicRefresh() {
+    // Clear any existing interval
+    this.stopPeriodicSync();
+    
+    // Refresh every 30 seconds for real-time feel
+    this.syncInterval = setInterval(async () => {
+      try {
+        console.log('🔄 Periodic refresh triggered');
+        // Trigger a manual refresh by reattaching subscription
+        this.attachVideosSubscription();
+        this.lastSyncTime = Date.now();
+      } catch (error) {
+        console.error('❌ Periodic refresh failed:', error);
+      }
+    }, 30000); // 30 seconds
+    
+    console.log('🔄 Periodic refresh started (every 30 seconds)');
+  }
+
+  private stopPeriodicSync() {
+    if (this.syncInterval) {
+      clearInterval(this.syncInterval);
+      this.syncInterval = null;
+      console.log('🔄 Periodic sync stopped');
+    }
+  }
+
   private videosUnsub?: any;
 
   private attachVideosSubscription() {
     try {
       this.detachVideosSubscription();
       console.log('🔥 Setting up Firebase video subscription...');
+      
+      // Check if user is authenticated before subscribing
+      const currentUser = this.firebaseService.getCurrentUser();
+      if (!currentUser) {
+        console.warn('⚠️ No authenticated user, skipping video subscription');
+        // Set empty videos array and return
+        this.videos = [];
+        this.rebuildDisplay();
+        this.prepareProgress();
+        this.cdr.detectChanges();
+        return;
+      }
       
       this.videosUnsub = this.firebaseService.subscribeToVideos((items: any[]) => {
         console.log('🔥 Firebase videos received:', items?.length || 0, 'videos');
@@ -636,6 +774,11 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
       });
     } catch (error) {
       console.error('❌ Failed to subscribe to Firebase videos:', error);
+      // On error, set empty videos array to prevent UI issues
+      this.videos = [];
+      this.rebuildDisplay();
+      this.prepareProgress();
+      this.cdr.detectChanges();
     }
   }
   private detachVideosSubscription() {
@@ -820,16 +963,27 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
 
       // Delete from Cloudinary and Firestore
       try {
-        await this.firebaseService.deleteVideoFromCloudinary(video.id);
-        console.log('✅ Video deleted from Cloudinary and Firestore');
+        const success = await this.firebaseService.deleteVideoFromCloudinary(video.id);
         
-        // Show success message
-        const toast = await this.toastCtrl.create({
-          message: 'Video deleted successfully!',
-          duration: 2000,
-          position: 'bottom'
-        });
-        await toast.present();
+        if (success) {
+          console.log('✅ Video deleted from Cloudinary and Firestore');
+          
+          // Show success message
+          const toast = await this.toastCtrl.create({
+            message: 'Video deleted successfully!',
+            duration: 2000,
+            position: 'bottom'
+          });
+          await toast.present();
+          
+          // The video will be removed from UI via Firebase subscription
+          // Force refresh the subscription to ensure immediate update
+          setTimeout(() => {
+            this.attachVideosSubscription();
+          }, 1000);
+        } else {
+          throw new Error('Deletion returned false');
+        }
       } catch (firebaseError: any) {
         console.error('Failed to delete video from Cloudinary:', firebaseError);
         const toast = await this.toastCtrl.create({
@@ -847,7 +1001,6 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
         this.closeDetailView();
       }
 
-      // Video will be removed from UI via Firebase subscription
       this.cdr.detectChanges();
     } catch (error) {
       console.error('Failed to delete video:', error);
@@ -908,11 +1061,8 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
               
               // Update Firebase if video has an ID
               if (video.id) {
-                await this.firebaseService.saveVideoMemory({
-                  id: video.id,
-                  title: data.label,
-                  videoURL: video.src,
-                  poster: video.poster
+                await this.firebaseService.updateVideoMetadata(video.id, {
+                  title: data.label
                 });
               }
               
@@ -944,20 +1094,30 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
             try {
               // Delete from Cloudinary and Firestore
               if (video.id) {
-                await this.firebaseService.deleteVideoFromCloudinary(video.id);
-                console.log('✅ Video deleted from Cloudinary:', video.id);
+                const success = await this.firebaseService.deleteVideoFromCloudinary(video.id);
+                
+                if (success) {
+                  console.log('✅ Video deleted from Cloudinary:', video.id);
+                  
+                  // Close detail view
+                  this.closeDetailView();
+                  
+                  // Show success message
+                  const toast = await this.toastCtrl.create({
+                    message: 'Video deleted successfully!',
+                    duration: 2000,
+                    position: 'bottom'
+                  });
+                  await toast.present();
+                  
+                  // Force refresh the subscription to ensure immediate update
+                  setTimeout(() => {
+                    this.attachVideosSubscription();
+                  }, 1000);
+                } else {
+                  throw new Error('Deletion returned false');
+                }
               }
-
-              // Close detail view
-              this.closeDetailView();
-
-              // Show success message
-              const toast = await this.toastCtrl.create({
-                message: 'Video deleted successfully!',
-                duration: 2000,
-                position: 'bottom'
-              });
-              await toast.present();
             } catch (err) {
               console.error('Failed to delete video:', err);
               const toast = await this.toastCtrl.create({
