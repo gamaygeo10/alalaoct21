@@ -22,6 +22,8 @@ interface VideoMeta {
   label?: string;
   createdAt: number;
   poster?: string;
+  thumbnail?: string;
+  thumb?: string;
 }
 interface VideoView extends VideoMeta { src: string; }
 
@@ -83,6 +85,44 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
     private location: Location,
     private toastCtrl: ToastController,
   ) {}
+
+  // Data-URL SVG placeholder (used when no poster/thumbnail is available)
+  readonly placeholderDataUrl: string = 'data:image/svg+xml;utf8,' + encodeURIComponent(`
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9" width="160" height="90">
+      <rect width="16" height="9" fill="#0b0b0b" />
+      <circle cx="8" cy="4.5" r="3" fill="rgba(255,255,255,0.03)" />
+      <polygon points="6,3.2 6,5.8 9,4.5" fill="#ffffff" />
+    </svg>
+  `);
+
+  // Called from the img (error) event to ensure a visible placeholder is shown
+  onThumbError(ev: Event, video?: VideoView) {
+    try {
+      const img = ev?.target as HTMLImageElement | null;
+      if (img) img.src = this.placeholderDataUrl;
+      if (video) video.poster = this.placeholderDataUrl;
+      this.cdr.detectChanges();
+    } catch (e) { /* swallow */ }
+  }
+
+  // Called when the gallery <video> has an error loading/playing — fall back to placeholder poster
+  onThumbVideoError(ev: Event, video?: VideoView) {
+    try {
+      const vid = ev?.target as HTMLVideoElement | null;
+      if (vid) {
+        try { vid.pause(); } catch {}
+        // show placeholder as a poster image
+        vid.poster = this.placeholderDataUrl;
+        vid.src = '';
+      }
+      if (video) {
+        video.poster = this.placeholderDataUrl;
+        // clear src to avoid repeated errors
+        video.src = '';
+      }
+      this.cdr.detectChanges();
+    } catch (e) { /* swallow */ }
+  }
 
   /* ---------- Lifecycle ---------- */
 
@@ -520,16 +560,25 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
         return; 
       }
       const newVid: VideoView = { 
-        id: detail.meta.id, 
-        path: detail.meta.path, 
-        label: detail.meta.label, 
-        createdAt: detail.meta.createdAt, 
-        poster: detail.meta.poster, 
-        src: detail.src 
+        id: detail.meta.id,
+        path: detail.meta.path,
+        label: detail.meta.label,
+        createdAt: detail.meta.createdAt,
+        poster: detail.meta.poster || detail.meta.thumbnailUrl || detail.thumbnail || detail.thumb,
+        src: detail.src || detail.meta.videoUrl || detail.meta.downloadURL || detail.meta.videoURL || detail.url
       };
       // Avoid duplicates
       if (this.videos.some(v => v.id === newVid.id)) return;
       this.videos.unshift(newVid);
+      // If there's no poster/thumbnail, try to generate one from the video first frame
+      if (!newVid.poster && newVid.src) {
+        this.generateThumbnailFromVideo(newVid.src).then((dataUrl) => {
+          if (dataUrl) {
+            newVid.poster = dataUrl;
+            this.cdr.detectChanges();
+          }
+        }).catch(() => {});
+      }
       this.displayVideos = this.makeLoopDisplay(this.videos);
       this.progress.unshift({ current: 0, duration: 0 });
       this.cdr.detectChanges();
@@ -551,10 +600,12 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
         const firebaseVideos: VideoView[] = (items || []).map((v: any) => ({
           id: v.id,
           path: '', // No local path for Cloudinary videos
-          label: v.label,
-          createdAt: v.createdAt,
-          src: v.downloadURL, // Cloudinary video URL
-          poster: v.thumbnailUrl // Cloudinary thumbnail URL
+          label: v.label || v.title || v.name,
+          createdAt: v.createdAt || v.timestamp || Date.now(),
+          // Normalize video URL fields (downloadURL, videoURL, url, src)
+          src: v.downloadURL || v.videoURL || v.videoUrl || v.video || v.src || v.url,
+          // Normalize poster/thumbnail fields
+          poster: v.thumbnailUrl || v.thumbnail || v.thumb || v.poster
         }));
 
         console.log('🔥 Processed Firebase videos:', firebaseVideos.length);
@@ -564,6 +615,22 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
         this.rebuildDisplay();
         this.prepareProgress();
         this.cdr.detectChanges();
+
+        // For videos that lack a poster/thumbnail, attempt to generate a thumbnail (capture first frame)
+        // Do this asynchronously so UI isn't blocked.
+        this.videos.forEach((vid) => {
+          if (!vid.poster && vid.src) {
+            this.generateThumbnailFromVideo(vid.src).then((dataUrl) => {
+              if (dataUrl) {
+                vid.poster = dataUrl;
+                this.cdr.detectChanges();
+              }
+            }).catch((err) => {
+              // ignore generation errors (CORS or unsupported)
+              console.debug('Thumbnail generation failed for', vid.id, err);
+            });
+          }
+        });
         
         console.log('🔥 Videos updated in UI:', this.videos.length);
       });
@@ -598,6 +665,79 @@ export class VideoMemoriesPage implements OnInit, AfterViewInit, OnDestroy {
     const { role, data } = await alert.onDidDismiss();
     if (role !== 'confirm') return null;
     return (data?.values?.label ?? '') as string;
+  }
+
+  /**
+   * Attempt to capture the first frame of a video URL and return a data URL (png).
+   * Returns null if capture fails (CORS, unsupported, etc.).
+   */
+  private generateThumbnailFromVideo(videoUrl: string): Promise<string | null> {
+    return new Promise((resolve) => {
+      try {
+        const video = document.createElement('video') as HTMLVideoElement;
+        video.crossOrigin = 'anonymous';
+        video.preload = 'metadata';
+        video.src = videoUrl;
+
+        const cleanup = () => {
+          try { video.pause(); } catch {}
+          video.src = '';
+        };
+
+        const onLoaded = () => {
+          try {
+            video.currentTime = 0.05; // small offset to ensure frame available
+          } catch (err) {
+            // If seeking not allowed, try to capture anyway
+          }
+        };
+
+        const onSeeked = () => {
+          try {
+            const canvas = document.createElement('canvas') as HTMLCanvasElement;
+            canvas.width = video.videoWidth || 320;
+            canvas.height = video.videoHeight || 180;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) { cleanup(); resolve(null); return; }
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL('image/png');
+            cleanup();
+            resolve(dataUrl);
+          } catch (err) {
+            cleanup();
+            resolve(null);
+          }
+        };
+
+        const onError = () => { cleanup(); resolve(null); };
+
+        video.addEventListener('loadedmetadata', onLoaded, { once: true });
+        video.addEventListener('seeked', onSeeked, { once: true });
+        video.addEventListener('error', onError, { once: true });
+
+        // As a timeout fallback (some servers don't allow seeking), try capturing after a short delay
+        const fallback = setTimeout(() => {
+          try {
+            const canvas = document.createElement('canvas') as HTMLCanvasElement;
+            canvas.width = video.videoWidth || 320;
+            canvas.height = video.videoHeight || 180;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) { cleanup(); resolve(null); return; }
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL('image/png');
+            cleanup();
+            resolve(dataUrl);
+          } catch (err) {
+            cleanup();
+            resolve(null);
+          }
+        }, 1500);
+
+        // If the video is cross-origin and lacks CORS headers, canvas drawImage will throw — we'll catch and return null.
+      } catch (e) {
+        resolve(null);
+      }
+    });
   }
 
   // ===== Gallery functionality =====
